@@ -12,8 +12,48 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure settings.gradle repositories
+      - name: Apply Android 6 & Native Upgrades (Hardware Acceleration, Fullscreen, Back Button, File Save, Dark Launch)
         run: |
+          mkdir -p app/src/main/java/com/frechess/app app/src/main/res/values app/src/main/assets
+
+          # Copy root index.html into assets if present (works with both 2-file and full-repo setups)
+          if [ -f "index.html" ]; then
+            cp -f index.html app/src/main/assets/index.html
+          fi
+
+          # Ensure AndroidManifest.xml explicitly enables hardware acceleration on <application>
+          if [ -f "app/src/main/AndroidManifest.xml" ]; then
+            python3 - << 'PYEOF'
+          import re
+          p = "app/src/main/AndroidManifest.xml"
+          with open(p, "r", encoding="utf-8") as mf:
+              xml = mf.read()
+          if re.search(r'<application[^>]*android:hardwareAccelerated=', xml):
+              xml = re.sub(r'(<application[^>]*?)android:hardwareAccelerated="[^"]*"', r'\1android:hardwareAccelerated="true"', xml, count=1)
+          else:
+              xml = re.sub(r'<application\b', '<application android:hardwareAccelerated="true"', xml, count=1)
+          with open(p, "w", encoding="utf-8") as mf:
+              mf.write(xml)
+          PYEOF
+            echo "Enabled android:hardwareAccelerated=true in AndroidManifest.xml"
+          fi
+
+          # Bundle mqtt.min.js locally for instant offline startup (prefer repo file, else download with fallback)
+          if [ -f "mqtt.min.js" ]; then
+            cp -f mqtt.min.js app/src/main/assets/mqtt.min.js
+          elif [ ! -s "app/src/main/assets/mqtt.min.js" ]; then
+            echo "Downloading mqtt.min.js from jsDelivr..."
+            if ! curl --retry 3 --retry-delay 2 -fsSL "https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js" -o app/src/main/assets/mqtt.min.js; then
+              echo "jsDelivr failed, falling back to unpkg..."
+              curl --retry 3 --retry-delay 2 -fsSL "https://unpkg.com/mqtt@5.17.0/dist/mqtt.min.js" -o app/src/main/assets/mqtt.min.js
+            fi
+          fi
+          if [ ! -s "app/src/main/assets/mqtt.min.js" ]; then
+            echo "ERROR: mqtt.min.js is missing or empty!"
+            exit 1
+          fi
+          echo "Bundled mqtt.min.js size: $(wc -c < app/src/main/assets/mqtt.min.js) bytes"
+
           cat << 'EOF' > settings.gradle
           pluginManagement {
               repositories {
@@ -31,6 +71,271 @@ jobs:
           }
           rootProject.name = "frechess"
           include ':app'
+          EOF
+
+          cat << 'EOF' > app/src/main/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg_dark">#13120f</color>
+              <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
+                  <item name="android:windowBackground">@color/bg_dark</item>
+                  <item name="android:colorBackground">@color/bg_dark</item>
+                  <item name="android:statusBarColor">@color/bg_dark</item>
+                  <item name="android:navigationBarColor">@color/bg_dark</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:hardwareAccelerated">true</item>
+              </style>
+          </resources>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/frechess/app/MainActivity.java
+          package com.frechess.app;
+
+          import android.annotation.SuppressLint;
+          import android.app.Activity;
+          import android.content.pm.ActivityInfo;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          public class MainActivity extends Activity {
+              private WebView webView;
+              private ValueCallback<Uri[]> filePathCallback;
+              private String pendingSaveContent = null;
+              private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
+              private static final int CREATE_DOCUMENT_REQUEST_CODE = 1002;
+
+              @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                  getWindow().setFlags(
+                          WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                          WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                  );
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  getWindow().getDecorView().setBackgroundColor(Color.parseColor("#13120f"));
+                  hideSystemUI();
+
+                  webView = new WebView(this);
+                  webView.setBackgroundColor(Color.parseColor("#13120f"));
+                  // Hardware GPU layer & remove extra compositing overhead
+                  webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                  webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  webView.setVerticalScrollBarEnabled(false);
+                  webView.setHorizontalScrollBarEnabled(false);
+                  webView.setVerticalFadingEdgeEnabled(false);
+                  webView.setHorizontalFadingEdgeEnabled(false);
+                  webView.setHapticFeedbackEnabled(false);
+                  setContentView(webView);
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowFileAccessFromFileURLs(true);
+                  settings.setAllowUniversalAccessFromFileURLs(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+
+                  // Performance & touch-latency optimizations (API 23+ safe)
+                  settings.setSupportZoom(false);
+                  settings.setBuiltInZoomControls(false);
+                  settings.setDisplayZoomControls(false);
+                  settings.setGeolocationEnabled(false);
+                  settings.setSaveFormData(false);
+                  settings.setNeedInitialFocus(false);
+                  settings.setTextZoom(100);
+                  setLegacyRenderPriority(settings);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                      settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      settings.setOffscreenPreRaster(true);
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                  }
+
+                  webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback,
+                                                       FileChooserParams fileChooserParams) {
+                          if (MainActivity.this.filePathCallback != null) {
+                              MainActivity.this.filePathCallback.onReceiveValue(null);
+                          }
+                          MainActivity.this.filePathCallback = filePathCallback;
+                          Intent intent = fileChooserParams.createIntent();
+                          try {
+                              startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE);
+                          } catch (Exception e) {
+                              MainActivity.this.filePathCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  webView.loadUrl("file:///android_asset/index.html");
+              }
+
+              @SuppressWarnings("deprecation")
+              private void setLegacyRenderPriority(WebSettings settings) {
+                  settings.setRenderPriority(WebSettings.RenderPriority.HIGH);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (webView != null) {
+                      webView.onResume();
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  if (webView != null) {
+                      webView.onPause();
+                  }
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (webView != null) {
+                      webView.destroy();
+                      webView = null;
+                  }
+                  super.onDestroy();
+              }
+
+              private void hideSystemUI() {
+                  View decorView = getWindow().getDecorView();
+                  int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                      flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+                  }
+                  decorView.setSystemUiVisibility(flags);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      hideSystemUI();
+                  }
+              }
+
+              private class AndroidBridge {
+                  @JavascriptInterface
+                  public void exitApp() {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              finish();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void saveFile(final String filename, final String content, final String mimeType) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              pendingSaveContent = content;
+                              Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                              intent.addCategory(Intent.CATEGORY_OPENABLE);
+                              intent.setType((mimeType != null && !mimeType.isEmpty()) ? mimeType : "*/*");
+                              intent.putExtra(Intent.EXTRA_TITLE, (filename != null && !filename.isEmpty()) ? filename : "frechess.pgn");
+                              try {
+                                  startActivityForResult(intent, CREATE_DOCUMENT_REQUEST_CODE);
+                              } catch (Exception e) {
+                                  pendingSaveContent = null;
+                                  Toast.makeText(MainActivity.this, "تعذر فتح مدير الملفات للحفظ", Toast.LENGTH_SHORT).show();
+                              }
+                          }
+                      });
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+                      if (filePathCallback == null) return;
+                      Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
+                      return;
+                  }
+                  if (requestCode == CREATE_DOCUMENT_REQUEST_CODE) {
+                      if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingSaveContent != null) {
+                          Uri uri = data.getData();
+                          try {
+                              OutputStream os = getContentResolver().openOutputStream(uri);
+                              if (os != null) {
+                                  os.write(pendingSaveContent.getBytes(StandardCharsets.UTF_8));
+                                  os.flush();
+                                  os.close();
+                                  Toast.makeText(this, "تم حفظ الملف بنجاح", Toast.LENGTH_SHORT).show();
+                              }
+                          } catch (Exception e) {
+                              Toast.makeText(this, "فشل حفظ الملف", Toast.LENGTH_SHORT).show();
+                          }
+                      }
+                      pendingSaveContent = null;
+                      return;
+                  }
+                  super.onActivityResult(requestCode, resultCode, data);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null) {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                          webView.evaluateJavascript(
+                                  "typeof window.handleAndroidBack === 'function' ? window.handleAndroidBack() : 'exit'",
+                                  new ValueCallback<String>() {
+                                      @Override
+                                      public void onReceiveValue(String value) {
+                                          if (value == null || !value.contains("handled")) {
+                                              MainActivity.super.onBackPressed();
+                                          }
+                                      }
+                                  }
+                          );
+                      } else {
+                          super.onBackPressed();
+                      }
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+          }
           EOF
 
       - name: Set up JDK 17
